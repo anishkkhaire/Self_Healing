@@ -1,0 +1,165 @@
+version: "3.8"
+
+services:
+  # Backend API service
+  backend:
+    build: ../backend
+    container_name: selfheal_backend
+    ports:
+      - "8000:8000"
+    environment:
+      # Anomaly detection settings
+      - AUTO_REMEDIATE=false
+      - SIMULATE=true
+      - AUTO_REMEDIATE_THRESHOLD=0.8
+      - WINDOW_SIZE=20
+      
+      # Kubernetes settings (disabled by default)
+      - K8S_ENABLED=false
+      
+      # Remediation settings
+      - COOLDOWN_MINUTES=15
+      - MAX_RESTARTS_PER_COOLDOWN=3
+      
+      # Logging
+      - LOG_LEVEL=INFO
+    volumes:
+      # Persist SQLite database and models
+      - ./backend_data:/app/data
+      - ./backend_models:/app/models
+      - ./backend_logs:/app/logs
+    networks:
+      - selfheal_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Frontend dashboard
+  dashboard:
+    build: ../dashboard
+    container_name: selfheal_dashboard
+    ports:
+      - "3000:3000"
+    environment:
+      - VITE_API_HOST=http://localhost:8000
+      - VITE_WS_HOST=ws://localhost:8000
+      - NODE_ENV=production
+    depends_on:
+      - backend
+    networks:
+      - selfheal_network
+    restart: unless-stopped
+
+  # Optional: Prometheus for metrics collection
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: selfheal_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - selfheal_network
+    restart: unless-stopped
+    profiles:
+      - monitoring
+
+  # Optional: Grafana for visualization
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: selfheal_grafana
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    depends_on:
+      - prometheus
+    networks:
+      - selfheal_network
+    restart: unless-stopped
+    profiles:
+      - monitoring
+
+  # Optional: Redis for caching and session storage
+  redis:
+    image: redis:7.2-alpine
+    container_name: selfheal_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - selfheal_network
+    restart: unless-stopped
+    profiles:
+      - cache
+
+  # Optional: Kafka for event streaming (alternative to HTTP)
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: selfheal_zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - selfheal_network
+    profiles:
+      - kafka
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: selfheal_kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: true
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - selfheal_network
+    profiles:
+      - kafka
+
+# Named volumes for data persistence
+volumes:
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  redis_data:
+    driver: local
+  kafka_data:
+    driver: local
+
+# Network configuration
+networks:
+  selfheal_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
